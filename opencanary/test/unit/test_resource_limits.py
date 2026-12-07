@@ -1,6 +1,7 @@
 """Exercise the production listener factories with deterministic time."""
 
 import json
+import struct
 from unittest.mock import Mock
 
 import pytest
@@ -12,6 +13,9 @@ from twisted.python.failure import Failure
 
 from opencanary.config import Config, ConfigException
 from opencanary.logger import PyLogger
+from opencanary.modules.mongodb import CanaryMongoDB
+from opencanary.modules.mssql import MSSQL, MSSQLProtocol
+from opencanary.modules.mysql import CanaryMySQL
 from opencanary.modules.rdp import CanaryRDP
 from opencanary.modules.resource_limits import BoundedConnectionFactory
 from opencanary.modules.tcpbanner import CanaryTCPBanner
@@ -20,6 +24,9 @@ from opencanary.modules.vnc import CanaryVNC
 SERVICES = [
     ("rdp", CanaryRDP),
     ("vnc", CanaryVNC),
+    ("mongodb", CanaryMongoDB),
+    ("mysql", CanaryMySQL),
+    ("mssql", MSSQL),
     ("tcpbanner_1", CanaryTCPBanner),
 ]
 
@@ -47,7 +54,8 @@ def connect(factory):
 @pytest.mark.parametrize("prefix,service_class", SERVICES)
 @pytest.mark.parametrize("configured_limit", [None, 2])
 def test_connection_limit_and_release(prefix, service_class, configured_limit):
-    limit = 32 if configured_limit is None else configured_limit
+    default_limit = 10 if service_class is CanaryMongoDB else 32
+    limit = default_limit if configured_limit is None else configured_limit
     settings = {} if configured_limit is None else {prefix + ".max_connections": limit}
     factory = listener_factory(service_class, settings)
     protocols = [connect(factory) for _ in range(limit)]
@@ -66,6 +74,9 @@ def test_connection_limit_and_release(prefix, service_class, configured_limit):
     [
         ("rdp", CanaryRDP, 30),
         ("vnc", CanaryVNC, 20),
+        ("mongodb", CanaryMongoDB, 1800),
+        ("mysql", CanaryMySQL, 10),
+        ("mssql", MSSQL, 15),
         ("tcpbanner_1", CanaryTCPBanner, 60),
     ],
 )
@@ -137,7 +148,9 @@ def test_active_connections_still_have_absolute_deadline(prefix, service_class):
     factory = listener_factory(service_class, {prefix + ".max_duration": 25})
     protocol = connect(factory)
     # Isolate the wrapper's lifetime policy from individual wire protocols.
-    protocol.wrappedProtocol.dataReceived = Mock()
+    protocol.wrappedProtocol.dataReceived = Mock(
+        side_effect=lambda data: protocol.reset_idle_timeout()
+    )
     for _ in range(3):
         factory.reactor.advance(8)
         protocol.dataReceived(b"x")
@@ -160,6 +173,87 @@ def test_default_deadline_cannot_be_extended(prefix, service_class):
         protocol.dataReceived(b"x")
     factory.reactor.advance(4)
     assert protocol.transport.disconnected
+
+
+@pytest.mark.parametrize("service_class", [CanaryMySQL, MSSQL])
+def test_slow_sql_packets_obey_configured_deadline(service_class):
+    prefix = "mysql" if service_class is CanaryMySQL else "mssql"
+    settings = {prefix + ".max_duration": 60}
+    if service_class is MSSQL:
+        settings["mssql.timeout"] = 90
+    factory = listener_factory(service_class, settings)
+    protocol = connect(factory)
+    # Valid headers for incomplete MySQL auth / TDS prelogin messages.
+    header = (
+        b"\xfc\xff\x00\x01"
+        if service_class is CanaryMySQL
+        else struct.pack(">BBHHBB", 18, 1, 65535, 0, 1, 0)
+    )
+    protocol.dataReceived(header)
+    for _ in range(6):
+        factory.reactor.advance(9)
+        protocol.dataReceived(b"\x00")
+        assert not protocol.transport.disconnecting
+    factory.reactor.advance(6)
+    assert protocol.transport.disconnected
+
+
+def test_mysql_receive_buffer_is_bounded():
+    protocol = connect(listener_factory(CanaryMySQL))
+    protocol.dataReceived(b"x" * 65537)
+    assert protocol.transport.disconnected
+    assert protocol.wrappedProtocol._buffer == b""
+
+
+def test_mssql_accepts_coalesced_reads_across_maximum_packet_boundary():
+    protocol = connect(listener_factory(MSSQL))
+    inner = protocol.wrappedProtocol
+    inner.process = Mock()
+    first = struct.pack(">BBHHBB", 18, 1, 65535, 0, 1, 0) + b"x" * (65535 - 8)
+    second = inner.build_packet(MSSQLProtocol.NMAP_PROBE_1)
+
+    protocol.dataReceived(first[:-1])
+    assert len(inner._buffer) == 65534
+    inner.process.assert_not_called()
+
+    protocol.dataReceived(first[-1:] + second[:3])
+    assert not protocol.transport.disconnecting
+    assert inner.process.call_args.args[0].payload == first[8:]
+    assert inner._buffer == second[:3]
+
+    protocol.dataReceived(second[3:] + second)
+    assert inner.process.call_count == 3
+    assert inner._buffer == b""
+
+
+def test_mssql_rejects_a_packet_shorter_than_its_header():
+    protocol = connect(listener_factory(MSSQL))
+    protocol.dataReceived(struct.pack(">BBHHBB", 18, 1, 7, 0, 1, 0))
+    assert protocol.transport.disconnected
+    assert protocol.wrappedProtocol._buffer == b""
+
+
+def test_mysql_rejects_oversized_declared_length_without_buffering_payload():
+    protocol = connect(listener_factory(CanaryMySQL))
+    protocol.dataReceived(b"\xff\xff\xff\x01")
+    assert protocol.transport.disconnected
+    assert protocol.wrappedProtocol._buffer == b""
+
+
+@pytest.mark.parametrize("limit", [16 * 1024 * 1024, 2048])
+def test_mongodb_rejects_large_messages_and_bounds_memory(limit):
+    settings = {} if limit == 16 * 1024 * 1024 else {"mongodb.max_buffer_size": limit}
+    factory = listener_factory(CanaryMongoDB, settings)
+    assert factory.wrappedFactory.max_buffer_size == limit
+    protocol = connect(factory)
+    protocol.dataReceived(struct.pack("<IIII", limit + 1, 1, 0, 2013))
+    assert protocol.transport.disconnected
+    assert protocol.wrappedProtocol.buffer == b""
+
+    protocol = connect(factory)
+    protocol.dataReceived(b"x" * (limit + 1))
+    assert protocol.transport.disconnected
+    assert protocol.wrappedProtocol.buffer == b""
 
 
 @pytest.mark.parametrize("option", ["max_connections", "timeout", "max_duration"])
@@ -233,14 +327,24 @@ def test_service_defaults_are_validated(defaults):
         BoundedConnectionFactory(Factory(), config, "test", **defaults)
 
 
-def test_persistent_banner_has_no_default_lifetime_limit():
-    factory = listener_factory(CanaryTCPBanner)
+@pytest.mark.parametrize("service_class", [CanaryMongoDB, MSSQL, CanaryTCPBanner])
+def test_persistent_services_have_no_default_lifetime_limit(service_class):
+    factory = listener_factory(service_class)
     assert factory.max_duration == 0
     protocol = connect(factory)
+    inner = protocol.wrappedProtocol
+    if service_class is CanaryMongoDB:
+        body = b"\x00\x00\x00\x00\x00" + inner.encode_bson({"hello": 1})
+        message = struct.pack("<IIII", 16 + len(body), 1, 0, 2013) + body
+    elif service_class is MSSQL:
+        message = inner.build_packet(MSSQLProtocol.NMAP_PROBE_1)
+    else:
+        message = b"monitoring\n"
     assert protocol._deadline_call is None
+    interval = 11 if service_class is CanaryMongoDB else 9
     for _ in range(120):
-        factory.reactor.advance(9)
-        protocol.dataReceived(b"monitoring\n")
+        factory.reactor.advance(interval)
+        protocol.dataReceived(message)
         assert not protocol.transport.disconnecting
     assert factory.connectionCount == 1
     # Removing the lifetime limit preserves idle expiry and slot cleanup.
@@ -251,11 +355,41 @@ def test_persistent_banner_has_no_default_lifetime_limit():
     assert factory.reactor.getDelayedCalls() == []
 
 
+@pytest.mark.parametrize("service_class,timeout", [(CanaryMongoDB, 30), (MSSQL, 15)])
+def test_incomplete_packets_do_not_extend_idle_timeout(service_class, timeout):
+    factory = listener_factory(service_class)
+    protocol = connect(factory)
+    protocol.dataReceived(b"\x00")
+    factory.reactor.advance(timeout - 1)
+    protocol.dataReceived(b"\x00")
+    assert not protocol.transport.disconnecting
+    factory.reactor.advance(1)
+    assert protocol.transport.disconnected
+    protocol.connectionLost(Failure(ConnectionDone()))
+    assert factory.connectionCount == 0
+
+
+def test_mongodb_completed_message_cancels_frame_timeout():
+    factory = listener_factory(CanaryMongoDB)
+    protocol = connect(factory)
+    inner = protocol.wrappedProtocol
+    body = b"\x00\x00\x00\x00\x00" + inner.encode_bson({"hello": 1})
+    message = struct.pack("<IIII", 16 + len(body), 1, 0, 2013) + body
+    protocol.dataReceived(message[:4])
+    factory.reactor.advance(29)
+    protocol.dataReceived(message[4:])
+    factory.reactor.advance(2)
+    assert not protocol.transport.disconnecting
+    assert len(factory.reactor.getDelayedCalls()) == 1
+
+
 @pytest.mark.parametrize("prefix,service_class", SERVICES)
 def test_zero_configuration_disables_lifetime_limit(prefix, service_class):
     factory = listener_factory(service_class, {prefix + ".max_duration": 0})
     protocol = connect(factory)
-    protocol.wrappedProtocol.dataReceived = Mock()
+    protocol.wrappedProtocol.dataReceived = Mock(
+        side_effect=lambda data: protocol.reset_idle_timeout()
+    )
     assert protocol._deadline_call is None
     for _ in range(20):
         factory.reactor.advance(9)

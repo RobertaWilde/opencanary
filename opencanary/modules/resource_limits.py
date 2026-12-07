@@ -21,13 +21,14 @@ class ResourceBoundedProtocol(ProtocolWrapper):
                 self.factory.timeout, self._expire
             )
         self._deadline_call = None
+        self._frame_call = None
         if self.factory.max_duration:
             self._deadline_call = self.factory.reactor.callLater(
                 self.factory.max_duration, self._expire
             )
 
     def _cancel_timers(self):
-        for name in ("_idle_call", "_deadline_call"):
+        for name in ("_idle_call", "_deadline_call", "_frame_call"):
             call = getattr(self, name, None)
             if call is not None and call.active():
                 call.cancel()
@@ -44,9 +45,22 @@ class ResourceBoundedProtocol(ProtocolWrapper):
     def dataReceived(self, data):
         if self.disconnecting:
             return
-        if data and self._idle_call is not None:
-            self._idle_call.reset(self.factory.timeout)
+        if data and self.factory.reset_timeout_on_data:
+            self.reset_idle_timeout()
         super().dataReceived(data)
+
+    def reset_idle_timeout(self):
+        if self._idle_call is not None and self._idle_call.active():
+            self._idle_call.reset(self.factory.timeout)
+
+    def start_frame_timeout(self, timeout):
+        if self._frame_call is None:
+            self._frame_call = self.factory.reactor.callLater(timeout, self._expire)
+
+    def cancel_frame_timeout(self):
+        if self._frame_call is not None:
+            self._frame_call.cancel()
+            self._frame_call = None
 
     def connectionLost(self, reason):
         self._cancel_timers()
@@ -65,10 +79,12 @@ class BoundedConnectionFactory(WrappingFactory):
         default_max_connections=32,
         default_timeout=10,
         default_max_duration=60,
+        reset_timeout_on_data=True,
     ):
         """Use service defaults unless config overrides them; duration 0 is unlimited."""
         super().__init__(wrappedFactory)
         self.reactor = reactor
+        self.reset_timeout_on_data = reset_timeout_on_data
         self.connectionLimit = positive_setting(
             config, prefix + ".max_connections", default_max_connections, integer=True
         )
