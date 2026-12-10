@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid76688",
+  "B": "/home/dev/feedback/uid76688",
+  "sha": "a7b1882883b9b85d70d11fad1e723bff556a4066",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "thinkst",
+    "repo": "opencanary",
+    "sha": "a7b1882883b9b85d70d11fad1e723bff556a4066"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "opencanary",
+    "cloneUrl": "https://github.com/RobertaWilde/opencanary.git"
+  },
+  "at": "2026-12-10T03:45:32.165Z"
+}
